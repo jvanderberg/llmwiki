@@ -1,0 +1,702 @@
+#!/usr/bin/env python3
+"""wiki - an immutable, append-only personal knowledge store for LLM agents.
+
+Source of truth: wiki.db next to this script (override with $WIKI_DB).
+The DB is append-only; an "edit" is a new revision. Current state is the latest
+revision per doc. Markdown export is a one-way derived view.
+
+Common verbs:
+  wiki init                                   create/upgrade the DB + seed docs
+  wiki recall "<query>" [--type T --project P --limit N]
+  wiki get <slug> [--raw|--json]
+  wiki ingest --slug S --type T --title "..." [--body-file F | --body "..." | -]
+              [--summary ...] [--agent ...] [--reason ...]
+              [--meta k=v ...] [--clear-meta]
+              [--link kind:slug ...] [--clear-links]
+  wiki link <from-slug> <kind> <to-slug> [--agent ...]
+  wiki index [--type T]
+  wiki log [--limit N]
+  wiki history <slug>
+  wiki lint
+  wiki export [dir]                           default: <repo>/export
+  wiki revert --agent A [--since ISO] [--before ISO] [--apply]
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("WIKI_DB", REPO / "wiki.db"))
+SCHEMA = REPO / "schema.sql"
+TYPES = ("system", "project", "topic", "source", "note")
+LINK_KINDS = ("related", "part_of", "supersedes", "cites", "contradicts")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def connect():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA busy_timeout = 30000")
+    return con
+
+
+class WikiError(Exception):
+    """A user-facing validation error. Caught at top level (single command) or
+    per-record (batch ingest), so one bad record doesn't abort the batch."""
+
+
+def die(msg, code=1):
+    raise WikiError(msg)
+
+
+# ---------------------------------------------------------------- helpers
+
+def doc_by_slug(con, slug):
+    return con.execute("SELECT * FROM docs WHERE slug = ?", (slug,)).fetchone()
+
+
+def current_rev(con, doc_id):
+    return con.execute(
+        "SELECT * FROM revisions WHERE doc_id = ? ORDER BY id DESC LIMIT 1", (doc_id,)
+    ).fetchone()
+
+
+def rev_meta(con, rev_id):
+    rows = con.execute(
+        "SELECT key, value FROM meta WHERE revision_id = ? ORDER BY key", (rev_id,)
+    ).fetchall()
+    return [(r["key"], r["value"]) for r in rows]
+
+
+def rev_links(con, rev_id):
+    rows = con.execute(
+        "SELECT l.kind, d.slug FROM links l JOIN docs d ON d.id = l.target_doc_id "
+        "WHERE l.revision_id = ? ORDER BY l.kind, d.slug",
+        (rev_id,),
+    ).fetchall()
+    return [(r["kind"], r["slug"]) for r in rows]
+
+
+def refresh_fts(con, slug):
+    con.execute("DELETE FROM fts WHERE slug = ?", (slug,))
+    row = con.execute(
+        "SELECT title, body, summary FROM current WHERE slug = ?", (slug,)
+    ).fetchone()
+    if row:
+        con.execute(
+            "INSERT INTO fts(slug, title, body, summary) VALUES (?,?,?,?)",
+            (slug, row["title"], row["body"], row["summary"] or ""),
+        )
+
+
+def add_event(con, kind, doc_id, detail):
+    con.execute(
+        "INSERT INTO events(kind, doc_id, created, detail) VALUES (?,?,?,?)",
+        (kind, doc_id, now_iso(), detail),
+    )
+
+
+def parse_meta(items):
+    out = []
+    for it in items or []:
+        if "=" not in it:
+            die(f"bad --meta '{it}', expected key=value")
+        k, v = it.split("=", 1)
+        out.append((k.strip(), v.strip()))
+    return out
+
+
+def parse_link(items):
+    out = []
+    for it in items or []:
+        if ":" not in it:
+            die(f"bad --link '{it}', expected kind:slug")
+        kind, slug = it.split(":", 1)
+        kind, slug = kind.strip(), slug.strip()
+        if kind not in LINK_KINDS:
+            die(f"bad link kind '{kind}', one of {', '.join(LINK_KINDS)}")
+        out.append((kind, slug))
+    return out
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_init(args):
+    fresh = not DB_PATH.exists()
+    con = connect()
+    con.executescript(SCHEMA.read_text())
+    con.commit()
+    if fresh or not doc_by_slug(con, "home"):
+        _seed(con)
+    con.commit()
+    print(f"wiki: initialized {DB_PATH}")
+
+
+def _seed(con):
+    home = (
+        "# Wiki home\n\n"
+        "This is an LLM-maintained knowledge store. The database is the source of "
+        "truth; markdown is a one-way export.\n\n"
+        "- **Conventions:** see `CLAUDE.md` / `AGENTS.md` in the repo.\n"
+        "- **Browse:** `wiki index` for the catalog, `wiki log` for the timeline.\n"
+        "- **Active work:** see [[now]].\n"
+    )
+    now = (
+        "# Now\n\n"
+        "Rolling snapshot of current focus and active threads across all projects. "
+        "The first thing an agent should read to get oriented.\n\n"
+        "_(empty — update as work happens)_\n"
+    )
+    for slug, title, body in (("home", "Wiki home", home), ("now", "Now", now)):
+        _write_revision(con, "system", slug, title, body,
+                        summary="Standard orientation page.",
+                        agent="init", reason="seed", meta=[], links=[],
+                        clear_meta=True, clear_links=True)
+    add_event(con, "init", None, "seeded home + now")
+
+
+def _write_revision(con, type_, slug, title, body, summary, agent, reason,
+                    meta, links, clear_meta, clear_links, autolink=True):
+    """Create a doc if needed and append a new revision (full snapshot)."""
+    doc = doc_by_slug(con, slug)
+    if doc is None:
+        if not type_:
+            die(f"new doc '{slug}' needs --type ({'/'.join(TYPES)})")
+        if type_ not in TYPES:
+            die(f"bad --type '{type_}'")
+        if not title:
+            die(f"new doc '{slug}' needs --title")
+        cur = con.execute(
+            "INSERT INTO docs(type, slug, created) VALUES (?,?,?)",
+            (type_, slug, now_iso()),
+        )
+        doc_id = cur.lastrowid
+        prev = None
+    else:
+        doc_id = doc["id"]
+        if type_ and type_ != doc["type"]:
+            die(f"'{slug}' is type '{doc['type']}', cannot change to '{type_}'")
+        prev = current_rev(con, doc_id)
+
+    # Carry forward from previous revision unless overridden.
+    if prev is not None:
+        title = title if title is not None else prev["title"]
+        body = body if body is not None else prev["body"]
+        summary = summary if summary is not None else prev["summary"]
+        carried_meta = [] if clear_meta else rev_meta(con, prev["id"])
+        carried_links = [] if clear_links else rev_links(con, prev["id"])
+    else:
+        carried_meta, carried_links = [], []
+
+    if body is None:
+        die(f"'{slug}' needs a body (--body / --body-file / -)")
+
+    cur = con.execute(
+        "INSERT INTO revisions(doc_id, title, body, summary, created, agent, reason) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (doc_id, title, body, summary, now_iso(), agent, reason),
+    )
+    rev_id = cur.lastrowid
+
+    all_meta = carried_meta + (meta or [])
+    for k, v in all_meta:
+        con.execute("INSERT INTO meta(revision_id, key, value) VALUES (?,?,?)",
+                    (rev_id, k, v))
+
+    all_links = list(dict.fromkeys(carried_links + (links or [])))  # dedup, keep order
+    if autolink and body:
+        linked = {s for _, s in all_links}
+        for m in re.findall(r"\[\[([a-z0-9][a-z0-9-]*)\]\]", body):
+            if m not in linked and m != slug and doc_by_slug(con, m):
+                all_links.append(("related", m))
+                linked.add(m)
+    for kind, tslug in all_links:
+        tgt = doc_by_slug(con, tslug)
+        if tgt is None:
+            die(f"link target '{tslug}' does not exist (create it first)")
+        con.execute("INSERT INTO links(revision_id, target_doc_id, kind) VALUES (?,?,?)",
+                    (rev_id, tgt["id"], kind))
+
+    refresh_fts(con, slug)
+    return doc_id, rev_id
+
+
+def _read_body(args):
+    if args.body is not None:
+        return args.body
+    if args.body_file:
+        if args.body_file == "-":
+            return sys.stdin.read()
+        return Path(args.body_file).read_text()
+    if args.stdin:
+        return sys.stdin.read()
+    return None
+
+
+def cmd_ingest(args):
+    con = connect()
+    body = _read_body(args)
+    doc_id, rev_id = _write_revision(
+        con, args.type, args.slug, args.title, body, args.summary,
+        agent=args.agent, reason=args.reason or "ingest",
+        meta=parse_meta(args.meta), links=parse_link(args.link),
+        clear_meta=args.clear_meta, clear_links=args.clear_links,
+        autolink=not args.no_autolink,
+    )
+    add_event(con, "ingest", doc_id, f"{args.slug} rev#{rev_id} by {args.agent}")
+    con.commit()
+    print(f"wiki: ingested '{args.slug}' (doc {doc_id}, rev {rev_id})")
+
+
+_JSON_META_KEYS = ("status", "repo_path", "remote", "last_active", "priority",
+                   "confidence", "project", "source_url", "source_type")
+
+
+def cmd_ingest_json(args):
+    """Batch ingest from a JSON file (one object or a list) or a dir of *.json.
+
+    Each object: required `slug`; for new docs also `type` + `title` + `body`.
+    Optional: `summary`, `agent`, `reason`, `tags` (list), `links` (["kind:slug"]
+    or [{"kind","target"}]), `meta` (object; list values become multiple rows),
+    plus any of the standard keys (status, repo_path, ...) at top level.
+    Each record runs in a savepoint, so one bad record fails alone.
+    """
+    p = Path(args.path)
+    files = sorted(p.glob("*.json")) if p.is_dir() else [p]
+    records = []
+    for fp in files:
+        data = json.loads(fp.read_text())
+        records += [(fp, d) for d in (data if isinstance(data, list) else [data])]
+    con = connect()
+    ok, fail = 0, []
+    for fp, d in records:
+        con.execute("SAVEPOINT rec")
+        try:
+            meta = [("tag", t) for t in d.get("tags", [])]
+            for k in _JSON_META_KEYS:
+                if d.get(k) not in (None, ""):
+                    meta.append((k, str(d[k])))
+            for k, v in (d.get("meta") or {}).items():
+                meta += [(k, str(x)) for x in (v if isinstance(v, list) else [v])]
+            links = []
+            for l in d.get("links", []):
+                if isinstance(l, dict):
+                    links.append((l["kind"], l["target"]))
+                elif ":" in l:
+                    kind, tslug = l.split(":", 1)
+                    links.append((kind.strip(), tslug.strip()))
+            doc_id, rev_id = _write_revision(
+                con, d.get("type"), d["slug"], d.get("title"), d.get("body"),
+                d.get("summary"), agent=d.get("agent", args.agent),
+                reason=d.get("reason", "ingest-json"), meta=meta, links=links,
+                clear_meta=args.replace, clear_links=args.replace,
+                autolink=not args.no_autolink)
+            add_event(con, "ingest", doc_id, f"{d['slug']} rev#{rev_id} (json)")
+            con.execute("RELEASE rec")
+            ok += 1
+        except (WikiError, Exception) as e:  # noqa: B014 - intentional catch-all per record
+            con.execute("ROLLBACK TO rec")
+            con.execute("RELEASE rec")
+            fail.append((d.get("slug", str(fp)), str(e)))
+    con.commit()
+    print(f"wiki: ingested {ok}, failed {len(fail)}")
+    for s, e in fail:
+        print(f"  FAIL {s} -> {e}")
+
+
+def cmd_link(args):
+    con = connect()
+    doc_id, rev_id = _write_revision(
+        con, None, args.from_slug, None, None, None,
+        agent=args.agent, reason=f"link {args.kind} -> {args.to_slug}",
+        meta=[], links=[(args.kind, args.to_slug)],
+        clear_meta=False, clear_links=False,
+    )
+    add_event(con, "ingest", doc_id, f"link {args.from_slug} {args.kind} {args.to_slug}")
+    con.commit()
+    print(f"wiki: {args.from_slug} --{args.kind}--> {args.to_slug}")
+
+
+def cmd_get(args):
+    con = connect()
+    doc = doc_by_slug(con, args.slug)
+    if not doc:
+        die(f"no such doc '{args.slug}'")
+    rev = current_rev(con, doc["id"])
+    if args.raw:
+        print(rev["body"])
+        return
+    if args.json:
+        import json
+        print(json.dumps({
+            "slug": doc["slug"], "type": doc["type"], "title": rev["title"],
+            "summary": rev["summary"], "updated": rev["created"], "agent": rev["agent"],
+            "meta": rev_meta(con, rev["id"]), "links": rev_links(con, rev["id"]),
+            "body": rev["body"],
+        }, indent=2))
+        return
+    print(_render_page(con, doc, rev))
+
+
+def cmd_recall(args):
+    con = connect()
+    # OR the terms so partial matches surface; bm25 ranks docs matching more/rarer
+    # terms higher. Quote each term to neutralize FTS5 operator characters.
+    terms = re.findall(r"[A-Za-z0-9]+", args.query)
+    q = " OR ".join(f'"{t}"' for t in terms) if terms else args.query
+    sql = ("SELECT f.slug, f.title, snippet(fts, 2, '[', ']', ' … ', 12) AS snip, "
+           "bm25(fts) AS score FROM fts f WHERE fts MATCH ?")
+    params = [q]
+    rows = con.execute(sql + " ORDER BY score LIMIT 200", params).fetchall()
+    results = []
+    for r in rows:
+        doc = doc_by_slug(con, r["slug"])
+        if args.type and doc["type"] != args.type:
+            continue
+        if args.project:
+            rev = current_rev(con, doc["id"])
+            projs = [v for k, v in rev_meta(con, rev["id"]) if k == "project"]
+            if args.project not in projs:
+                continue
+        results.append((r, doc))
+        if len(results) >= args.limit:
+            break
+    add_event(con, "query", None, f"recall: {q!r} -> {len(results)} hits")
+    con.commit()
+    if not results:
+        print(f"wiki: no matches for {q!r}")
+        return
+    for r, doc in results:
+        print(f"[{doc['type']}] {r['slug']} — {r['title']}")
+        print(f"    {r['snip'].strip()}")
+    print(f"\n{len(results)} result(s). Read a page with: wiki get <slug>")
+
+
+def cmd_index(args):
+    con = connect()
+    rows = con.execute(
+        "SELECT type, slug, title, id AS rev FROM current "
+        + ("WHERE type = ? " if args.type else "")
+        + "ORDER BY type, slug",
+        ((args.type,) if args.type else ()),
+    ).fetchall()
+    if not rows:
+        print("wiki: empty")
+        return
+    cur_type = None
+    for r in rows:
+        if r["type"] != cur_type:
+            cur_type = r["type"]
+            print(f"\n## {cur_type}")
+        status = con.execute(
+            "SELECT value FROM meta WHERE revision_id = ? AND key='status'", (r["rev"],)
+        ).fetchone()
+        tag = f"  ({status['value']})" if status else ""
+        print(f"  - {r['slug']} — {r['title']}{tag}")
+
+
+def cmd_log(args):
+    con = connect()
+    rows = con.execute(
+        "SELECT created, kind, detail FROM events ORDER BY id DESC LIMIT ?",
+        (args.limit,),
+    ).fetchall()
+    for r in reversed(rows):
+        print(f"## [{r['created']}] {r['kind']} | {r['detail'] or ''}")
+
+
+def cmd_history(args):
+    con = connect()
+    doc = doc_by_slug(con, args.slug)
+    if not doc:
+        die(f"no such doc '{args.slug}'")
+    rows = con.execute(
+        "SELECT id, created, agent, reason FROM revisions WHERE doc_id = ? ORDER BY id",
+        (doc["id"],),
+    ).fetchall()
+    for r in rows:
+        print(f"rev {r['id']:>5}  {r['created']}  {r['agent'] or '?':<16}  {r['reason'] or ''}")
+
+
+def cmd_lint(args):
+    con = connect()
+    issues = 0
+
+    def report(label, rows, fmt):
+        nonlocal issues
+        if rows:
+            issues += len(rows)
+            print(f"\n## {label} ({len(rows)})")
+            for r in rows:
+                print("  - " + fmt(r))
+
+    # Orphans: non-system docs with no inbound links.
+    orphans = con.execute(
+        "SELECT c.slug, c.title FROM current c JOIN docs d ON d.slug=c.slug "
+        "WHERE d.type NOT IN ('system') AND d.id NOT IN "
+        "(SELECT target_doc_id FROM links WHERE revision_id IN (SELECT id FROM current))"
+    ).fetchall()
+    report("Orphans (no inbound links)", orphans, lambda r: f"{r['slug']} — {r['title']}")
+
+    # Contradictions flagged structurally.
+    contra = con.execute(
+        "SELECT c.slug, d.slug AS tgt FROM links l "
+        "JOIN current c ON c.id = l.revision_id JOIN docs d ON d.id = l.target_doc_id "
+        "WHERE l.kind='contradicts'"
+    ).fetchall()
+    report("Contradictions", contra, lambda r: f"{r['slug']} contradicts {r['tgt']}")
+
+    # Missing summaries.
+    nosum = con.execute(
+        "SELECT slug, title FROM current WHERE summary IS NULL OR summary=''"
+    ).fetchall()
+    report("Missing summary", nosum, lambda r: f"{r['slug']} — {r['title']}")
+
+    # Active projects whose real activity (last_active meta, else write date) is old.
+    stale = con.execute(
+        "SELECT c.slug, COALESCE(la.value, c.created) AS last FROM current c "
+        "JOIN meta m ON m.revision_id=c.id AND m.key='status' AND m.value='active' "
+        "LEFT JOIN meta la ON la.revision_id=c.id AND la.key='last_active' "
+        "WHERE COALESCE(la.value, c.created) < ?", (_days_ago(90),)
+    ).fetchall()
+    report("Stale active (>90d)", stale, lambda r: f"{r['slug']} (last active {r['last'][:10]})")
+
+    print(f"\nwiki lint: {issues} issue(s)." if issues else "wiki lint: clean.")
+    add_event(con, "lint", None, f"{issues} issues")
+    con.commit()
+
+
+def _days_ago(n):
+    from datetime import timedelta
+    return (datetime.now(timezone.utc) - timedelta(days=n)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------- export
+
+def _yaml_value(v):
+    if any(c in v for c in ':#"\n') or v.strip() != v:
+        return '"' + v.replace('"', '\\"') + '"'
+    return v
+
+
+def _render_page(con, doc, rev):
+    meta = rev_meta(con, rev["id"])
+    links = rev_links(con, rev["id"])
+    grouped = {}
+    for k, v in meta:
+        grouped.setdefault(k, []).append(v)
+    fm = [f"title: {_yaml_value(rev['title'])}", f"type: {doc['type']}",
+          f"slug: {doc['slug']}", f"updated: {rev['created']}"]
+    for k, vals in grouped.items():
+        if len(vals) == 1:
+            fm.append(f"{k}: {_yaml_value(vals[0])}")
+        else:
+            fm.append(f"{k}: [{', '.join(_yaml_value(v) for v in vals)}]")
+    out = ["---", *fm, "---", "", rev["body"].rstrip()]
+    if links:
+        out += ["", "## Links"]
+        for kind, tslug in links:
+            out.append(f"- {kind} → [[{tslug}]]")
+    return "\n".join(out) + "\n"
+
+
+def _export_path(con, doc, rev):
+    """type/[project/]slug.md ; projects nest topics/notes/sources by project meta."""
+    projs = [v for k, v in rev_meta(con, rev["id"]) if k == "project"]
+    if doc["type"] == "system":
+        return f"{doc['slug']}.md"
+    if doc["type"] == "project":
+        return f"projects/{doc['slug']}.md"
+    if projs:
+        return f"projects/{projs[0]}/{doc['slug']}.md"
+    return f"{doc['type']}s/{doc['slug']}.md"
+
+
+def cmd_export(args):
+    con = connect()
+    out = Path(args.dir) if args.dir else (REPO / "export")
+    out.mkdir(parents=True, exist_ok=True)
+    rows = con.execute("SELECT * FROM current ORDER BY slug").fetchall()
+    n = 0
+    catalog = {}
+    for rev in rows:
+        doc = doc_by_slug(con, rev["slug"])
+        rel = _export_path(con, doc, rev)
+        path = out / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_render_page(con, doc, rev))
+        catalog.setdefault(doc["type"], []).append((doc["slug"], rev["title"], rel))
+        n += 1
+    # generated index.md
+    idx = ["# Index", ""]
+    for t in TYPES:
+        if t in catalog:
+            idx.append(f"## {t}")
+            for slug, title, rel in sorted(catalog[t]):
+                idx.append(f"- [{title}]({rel}) — `{slug}`")
+            idx.append("")
+    (out / "index.md").write_text("\n".join(idx) + "\n")
+    # generated log.md
+    evs = con.execute("SELECT created, kind, detail FROM events ORDER BY id").fetchall()
+    log = ["# Log", ""] + [f"## [{e['created']}] {e['kind']} | {e['detail'] or ''}" for e in evs]
+    (out / "log.md").write_text("\n".join(log) + "\n")
+    print(f"wiki: exported {n} page(s) + index.md + log.md to {out}")
+
+
+# ---------------------------------------------------------------- revert
+
+GUARDS = ("guard_rev_delete",)
+
+
+def cmd_revert(args):
+    if not (args.since or args.before):
+        die("revert needs --since and/or --before")
+    con = connect()
+    where = ["agent = ?"]
+    params = [args.agent]
+    if args.since:
+        where.append("created >= ?"); params.append(args.since)
+    if args.before:
+        where.append("created < ?"); params.append(args.before)
+    clause = " AND ".join(where)
+    victims = con.execute(
+        f"SELECT id, doc_id, created, reason FROM revisions WHERE {clause} ORDER BY id",
+        params,
+    ).fetchall()
+    if not victims:
+        print("wiki: nothing matches"); return
+    affected = sorted({v["doc_id"] for v in victims})
+    print(f"Revisions to delete: {len(victims)}  (docs touched: {len(affected)})")
+    for v in victims:
+        print(f"  rev {v['id']} doc {v['doc_id']} {v['created']} {v['reason'] or ''}")
+    if not args.apply:
+        print("\nDry run. Re-run with --apply to delete.")
+        return
+    # Lift the delete guard for this transaction only.
+    con.execute("DROP TRIGGER IF EXISTS guard_rev_delete")
+    ids = ",".join(str(v["id"]) for v in victims)
+    con.execute(f"DELETE FROM revisions WHERE id IN ({ids})")
+    con.execute("DELETE FROM docs WHERE id NOT IN (SELECT doc_id FROM revisions)")
+    # Rebuild FTS from scratch.
+    con.execute("DELETE FROM fts")
+    for r in con.execute("SELECT slug, title, body, summary FROM current").fetchall():
+        con.execute("INSERT INTO fts(slug,title,body,summary) VALUES (?,?,?,?)",
+                    (r["slug"], r["title"], r["body"], r["summary"] or ""))
+    con.execute(
+        "CREATE TRIGGER guard_rev_delete BEFORE DELETE ON revisions "
+        "BEGIN SELECT RAISE(ABORT, 'revisions are immutable (use: wiki revert)'); END"
+    )
+    add_event(con, "revert", None, f"deleted {len(victims)} revs by {args.agent}")
+    con.commit()
+    print(f"\nwiki: reverted {len(victims)} revision(s).")
+
+
+# ---------------------------------------------------------------- argparse
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="wiki", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init").set_defaults(func=cmd_init)
+
+    g = sub.add_parser("ingest")
+    g.add_argument("--slug", required=True)
+    g.add_argument("--type", choices=TYPES)
+    g.add_argument("--title")
+    g.add_argument("--body")
+    g.add_argument("--body-file")
+    g.add_argument("-", dest="stdin", action="store_true", help="read body from stdin")
+    g.add_argument("--summary")
+    g.add_argument("--agent", default=os.environ.get("WIKI_AGENT", "unknown"))
+    g.add_argument("--reason")
+    g.add_argument("--meta", action="append", help="key=value (repeatable)")
+    g.add_argument("--clear-meta", action="store_true")
+    g.add_argument("--link", action="append", help="kind:slug (repeatable)")
+    g.add_argument("--clear-links", action="store_true")
+    g.add_argument("--no-autolink", action="store_true",
+                   help="don't turn [[slug]] in the body into related edges")
+    g.set_defaults(func=cmd_ingest)
+
+    g = sub.add_parser("ingest-json", help="batch ingest a JSON file or dir of *.json")
+    g.add_argument("path")
+    g.add_argument("--agent", default=os.environ.get("WIKI_AGENT", "unknown"))
+    g.add_argument("--replace", action="store_true",
+                   help="replace meta/links instead of carrying forward")
+    g.add_argument("--no-autolink", action="store_true")
+    g.set_defaults(func=cmd_ingest_json)
+
+    g = sub.add_parser("link")
+    g.add_argument("from_slug")
+    g.add_argument("kind", choices=LINK_KINDS)
+    g.add_argument("to_slug")
+    g.add_argument("--agent", default=os.environ.get("WIKI_AGENT", "unknown"))
+    g.set_defaults(func=cmd_link)
+
+    g = sub.add_parser("get")
+    g.add_argument("slug")
+    g.add_argument("--raw", action="store_true")
+    g.add_argument("--json", action="store_true")
+    g.set_defaults(func=cmd_get)
+
+    g = sub.add_parser("recall")
+    g.add_argument("query")
+    g.add_argument("--type", choices=TYPES)
+    g.add_argument("--project")
+    g.add_argument("--limit", type=int, default=8)
+    g.set_defaults(func=cmd_recall)
+
+    g = sub.add_parser("index")
+    g.add_argument("--type", choices=TYPES)
+    g.set_defaults(func=cmd_index)
+
+    g = sub.add_parser("log")
+    g.add_argument("--limit", type=int, default=20)
+    g.set_defaults(func=cmd_log)
+
+    g = sub.add_parser("history")
+    g.add_argument("slug")
+    g.set_defaults(func=cmd_history)
+
+    sub.add_parser("lint").set_defaults(func=cmd_lint)
+
+    g = sub.add_parser("export")
+    g.add_argument("dir", nargs="?")
+    g.set_defaults(func=cmd_export)
+
+    g = sub.add_parser("revert")
+    g.add_argument("--agent", required=True)
+    g.add_argument("--since")
+    g.add_argument("--before")
+    g.add_argument("--apply", action="store_true")
+    g.set_defaults(func=cmd_revert)
+
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        if args.cmd != "init" and not DB_PATH.exists():
+            die("no database. Run: wiki init")
+        args.func(args)
+    except WikiError as e:
+        print(f"wiki: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
